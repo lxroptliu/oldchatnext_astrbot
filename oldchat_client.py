@@ -31,7 +31,6 @@ import hashlib
 import hmac
 import ipaddress
 import json
-import logging
 import os
 import random
 import re
@@ -49,6 +48,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 )
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
+from astrbot.api import logger
+
 DEFAULT_BOOTSTRAP = "http://oc.mcl0.cn/bootstrap.json"
 DEFAULT_BASE = "http://39.106.204.155"
 
@@ -60,8 +61,6 @@ PROTOCOL_WS = "/v3/ws"
 
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CHARS = 4096
-
-_log = logging.getLogger("astrbot")
 
 CLIENTS: dict[str, "OldChatClient"] = {}
 """Active clients keyed by AstrBot platform id (adapter sets this)."""
@@ -481,7 +480,7 @@ class OldChatClient:
 
         if not keys:
             if self.pinned_pubkey:
-                _log.warning(
+                logger.warning(
                     "[oldchat] 无法获取在线公钥，使用已配置的固定公钥继续连接"
                 )
                 return bytes.fromhex(self.pinned_pubkey), self.pinned_key_id or 1
@@ -758,7 +757,7 @@ class OldChatClient:
             if isinstance(friends, list):
                 self._apply_presence(friends)
         except Exception as exc:  # noqa: BLE001
-            _log.debug("[oldchat] 刷新在线状态失败: %s", exc)
+            logger.debug("[oldchat] 刷新在线状态失败: %s", exc)
         return self._presence
 
     def friend_presence(self, user_id: int | str) -> dict:
@@ -785,7 +784,7 @@ class OldChatClient:
             result = await self.rpc("chat.onlineCount", {"chat_id": int(chat_id)})
             count = int(result.get("online") or 0)
         except Exception as exc:  # noqa: BLE001
-            _log.debug("[oldchat] 获取群在线人数失败: %s", exc)
+            logger.debug("[oldchat] 获取群在线人数失败: %s", exc)
         self._online_count[key] = (now, count)
         return count
 
@@ -818,7 +817,7 @@ class OldChatClient:
                     try:
                         await asyncio.wait_for(hello_ok.wait(), timeout=12)
                     except asyncio.TimeoutError:
-                        _log.warning("[oldchat] WS hello 超时，主动断开重连")
+                        logger.warning("[oldchat] WS hello 超时，主动断开重连")
                         try:
                             await ws.close(code=4001, reason="hello timeout")
                         except Exception:
@@ -833,7 +832,7 @@ class OldChatClient:
                         try:
                             event = self._noise.decrypt(raw)
                         except Exception as exc:  # noqa: BLE001
-                            _log.warning("[oldchat] 丢弃无法解密的 WS 帧: %s", exc)
+                            logger.warning("[oldchat] 丢弃无法解密的 WS 帧: %s", exc)
                             continue
                         if not isinstance(event, dict):
                             continue
@@ -862,7 +861,7 @@ class OldChatClient:
                         except (asyncio.CancelledError, Exception):
                             pass
         except ConnectionClosed as exc:
-            _log.warning(
+            logger.warning(
                 "[oldchat] WS 断开 code=%s reason=%s", exc.code, exc.reason
             )
             code = "WS_CLOSED" if self.ws_connected else "HELLO_TIMEOUT"
