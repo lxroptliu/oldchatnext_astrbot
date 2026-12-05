@@ -772,21 +772,46 @@ class OldChatClient:
             "fresh": fresh,
         }
 
-    async def chat_online_count(self, chat_id: int | str, ttl: float = 60.0) -> int:
-        """Return group online count via ``chat.onlineCount`` (cached)."""
+    async def chat_online_count(
+        self, chat_id: int | str, ttl: float = 60.0, timeout: float = 3.0
+    ) -> int:
+        """Return group online count via ``chat.onlineCount`` (cached).
+
+        The value is informational only (it feeds the humanize plugin's typing
+        delay), so a slow or unsupported ``chat.onlineCount`` must never block
+        or fail message handling. This method therefore applies its own
+        timeout, keeps the last known value on failure, and caches the failure
+        with a short retry window instead of hammering the server per message.
+        """
         key = str(chat_id)
         cached = self._online_count.get(key)
         now = time.time()
         if cached and now - cached[0] < ttl:
             return cached[1]
-        count = 0
+        count = cached[1] if cached else 0
         try:
-            result = await self.rpc("chat.onlineCount", {"chat_id": int(chat_id)})
+            result = await asyncio.wait_for(
+                self.rpc("chat.onlineCount", {"chat_id": int(chat_id)}),
+                timeout=max(0.5, timeout),
+            )
             count = int(result.get("online") or 0)
-        except Exception as exc:  # noqa: BLE001
+            self._online_count[key] = (now, count)
+        except Exception as exc:  # noqa: BLE001  (incl. asyncio.TimeoutError)
             logger.debug("[oldchat] 获取群在线人数失败: %s", exc)
-        self._online_count[key] = (now, count)
+            # Negative offset: retry in ~15s instead of the full TTL, without
+            # blocking the caller (the stale value is still returned above).
+            self._online_count[key] = (now - ttl + 15.0, count)
         return count
+
+    def cached_online_count(self, chat_id: int | str) -> int:
+        """Return the last known group online count without any network I/O."""
+        cached = self._online_count.get(str(chat_id))
+        return cached[1] if cached else 0
+
+    def online_count_fresh(self, chat_id: int | str, ttl: float = 60.0) -> bool:
+        """Whether the cached group online count is still considered fresh."""
+        cached = self._online_count.get(str(chat_id))
+        return bool(cached) and time.time() - cached[0] < ttl
 
     # -- websocket ---------------------------------------------------------- #
 
@@ -1054,10 +1079,15 @@ class OldChatClient:
         return media_id
 
     async def _upload_proxy(self, upload_id: str, data: bytes) -> None:
-        chunk_size = 524288
-        for offset in range(0, len(data), chunk_size):
+        # 256 KiB chunks: the gateway caps a whole request at 4 MiB and base64
+        # inflates by ~33%, so smaller chunks keep slow mobile links from
+        # timing out on every attempt.
+        chunk_size = 262144
+        offset = 0
+        total = len(data)
+        while offset < total:
             chunk = data[offset: offset + chunk_size]
-            await self.rpc(
+            result = await self.rpc(
                 "media.uploadChunk",
                 {
                     "upload_id": upload_id,
@@ -1065,6 +1095,13 @@ class OldChatClient:
                     "data_b64": base64.b64encode(chunk).decode(),
                 },
             )
+            # Always trust the server cursor: a mismatched offset makes the
+            # server reject the remaining chunks and the upload never lands.
+            try:
+                next_offset = int(result.get("next_offset") or 0)
+            except (TypeError, ValueError):
+                next_offset = 0
+            offset = next_offset if next_offset > offset else offset + len(chunk)
 
     async def _direct_upload(self, init: dict, data: bytes, mime: str) -> None:
         session = await self._http()
