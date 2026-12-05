@@ -1,0 +1,82 @@
+{
+  "base_url": {
+    "description": "旧聊服务器地址。默认 http://39.106.204.155；填官方引导域名 oc.mcl0.cn 会自动解析到真实主服。第三方自定义地址不会被 bootstrap 覆盖，防止账号被劫持到恶意服务器。修改后需重启适配器。",
+    "type": "string",
+    "default": "http://39.106.204.155"
+  },
+  "username": {
+    "description": "登录账号。与 token 二选一：填了账号密码可自动登录并复用 token。",
+    "type": "string",
+    "default": ""
+  },
+  "password": {
+    "description": "登录密码。仅用于首次登录换取 token，token 会落盘复用，建议登录成功后清空。",
+    "type": "string",
+    "default": ""
+  },
+  "token": {
+    "description": "访问令牌。留空则用上面的账号密码登录；填写后优先使用 token，无需再填密码。",
+    "type": "string",
+    "default": ""
+  },
+  "pinned_pubkey": {
+    "description": "【安全增强】固定服务器 Noise 公钥（64 位十六进制，不带 0x）。留空则自动从服务器获取。填错会导致连接被拒绝，请先确认来源可信。",
+    "type": "string",
+    "default": ""
+  },
+  "pinned_key_id": {
+    "description": "固定公钥对应的 key_id，配合 pinned_pubkey 使用。0 表示不校验 key_id。",
+    "type": "int",
+    "default": 0
+  },
+  "allow_bootstrap": {
+    "description": "是否允许用官方 bootstrap 文档解析真实服务器地址。仅对官方域名/默认主服生效；第三方自定义地址永远不会被重定向（防账号被劫持到恶意服务器）。注意：Noise 公钥始终从 bootstrap 获取，不受此开关影响，请勿关闭导致无法连接。",
+    "type": "bool",
+    "default": true
+  },
+  "allowed_users": {
+    "description": "【防注入】用户白名单，仅这些 user_id 能触发机器人；留空表示不限制。多个用逗号或空格分隔。",
+    "type": "string",
+    "default": ""
+  },
+  "blocked_users": {
+    "description": "【防注入】用户黑名单，这些 user_id 的消息会被直接丢弃。多个用逗号或空格分隔。",
+    "type": "string",
+    "default": ""
+  },
+  "max_text_len": {
+    "description": "单条入站消息最大字符数，超出部分截断，防止超长文本刷屏/滥用。范围 1-20000。",
+    "type": "int",
+    "default": 2000
+  },
+  "rate_limit": {
+    "description": "每个会话每秒最多处理多少条消息，超出丢弃，防止刷屏与会话反复切换。0 表示不限制。范围 0-60。",
+    "type": "int",
+    "default": 8
+  },
+  "allow_private_media": {
+    "description": "【SSRF 防护】是否允许从内网/本地地址下载媒体。默认关闭以阻止内网探测；若媒体服务器在内网可开启。",
+    "type": "bool",
+    "default": false
+  },
+  "allow_local_files": {
+    "description": "是否允许发送本地文件/图片。关闭后 file:// 与本地路径将被拒绝。敏感系统目录始终禁止读取。",
+    "type": "bool",
+    "default": true
+  },
+  "max_download_mb": {
+    "description": "单个媒体文件的最大下载/发送大小（MB），超出拒绝。范围 1-512。",
+    "type": "int",
+    "default": 64
+  },
+  "resolve_quote_media": {
+    "description": "引用图片识别：当用户引用一条图片/文件消息时，把被引用的媒体一并解析传给 AI（例如“识别这张图”）。关闭后引用只传文字。默认开启。",
+    "type": "bool",
+    "default": true
+  },
+  "enable_presence": {
+    "description": "在线状态与正在输入：登录后缓存好友在线状态(friends.list)、延迟缓存群在线人数(chat.onlineCount)，并把“对方正在输入/在线”状态写入事件供拟人插件的打字延迟联动。默认开启。",
+    "type": "bool",
+    "default": true
+  }
+}
