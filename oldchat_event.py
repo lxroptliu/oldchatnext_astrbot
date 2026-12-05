@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import hashlib
 import mimetypes
+import re
 import time
-from collections import OrderedDict
+import unicodedata
+from collections import OrderedDict, deque
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -171,15 +174,61 @@ _OUTBOUND_DEDUPE: OrderedDict[str, float] = OrderedDict()
 _OUTBOUND_DEDUPE_WINDOW = 12.0
 _OUTBOUND_DEDUPE_MAX = 500
 
+# Near-duplicate tracking. The exact fingerprint above only catches byte-equal
+# text; in practice a reply is often re-sent with a stray space or a different
+# quote character (``100 句"…"`` vs ``100句"…"``), which used to slip through and
+# reach the user twice. We therefore compare normalized text with a similarity
+# ratio over a longer window. Only long-ish texts are compared so ordinary short
+# interjections (``嗯嗯`` / ``嗯嗯~``) are never treated as duplicates.
+_OUTBOUND_RECENT: dict[str, deque] = {}
+_OUTBOUND_RECENT_WINDOW = 90.0
+_OUTBOUND_RECENT_MAX = 12
+_SIMILAR_RATIO = 0.90
+_SIMILAR_MIN_LEN = 12
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_QUOTE_FOLD = {
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u300c": '"',
+    "\u300d": '"',
+    "\u300e": '"',
+    "\u300f": '"',
+    "\u300a": '"',
+    "\u300b": '"',
+}
+_EDGE_PUNCT = "。．.!！?？~～,，、;；:：\"'()（）[]【】…—-_*"
+
+
+def _norm_text(text: str) -> str:
+    """Normalizes text so cosmetic differences cannot defeat dedupe.
+
+    Applies NFKC (full-width to half-width), drops zero-width/bidi controls,
+    folds the common CJK quote styles and removes *all* whitespace plus edge
+    punctuation. Two replies that differ only by a stray space, a full-width
+    quote or a trailing ``~`` therefore normalize to the same string.
+    """
+    if not text:
+        return ""
+    out = unicodedata.normalize("NFKC", str(text))
+    out = _ZERO_WIDTH_RE.sub("", out)
+    for src, dst in _QUOTE_FOLD.items():
+        out = out.replace(src, dst)
+    out = "".join(ch for ch in out if not ch.isspace())
+    return out.strip(_EDGE_PUNCT)
+
 
 def _chain_fingerprint(chain: list) -> str:
     """Stable fingerprint of the *deliverable* content of a message chain."""
     parts: list[str] = []
     for seg in chain or []:
         if isinstance(seg, Plain):
-            # Normalize away reasoning tags before fingerprinting so a reply
-            # with a leaked ``</think>`` and its clean twin dedupe to one send.
-            text = "".join(strip_think_tags(str(seg.text or "")).split())
+            # Normalize away reasoning tags and cosmetic differences (spaces,
+            # full-width quotes, zero-width chars) so a reply with a leaked
+            # ``</think>`` or a stray space and its clean twin dedupe to one send.
+            text = _norm_text(strip_think_tags(str(seg.text or "")))
             if text:
                 parts.append("t:" + text)
         elif isinstance(seg, Image):
@@ -204,6 +253,39 @@ def _chain_fingerprint(chain: list) -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8", "ignore")).hexdigest()
 
 
+def _plain_text_of(chain: list) -> str:
+    return "".join(
+        str(getattr(seg, "text", "") or "")
+        for seg in chain or []
+        if isinstance(seg, Plain)
+    )
+
+
+def _is_duplicate_text(chat_id: str, text: str) -> bool:
+    """Near-duplicate check for a conversation's recent outbound texts."""
+    norm = _norm_text(strip_think_tags(text))
+    if not norm:
+        return False
+    now = time.time()
+    seen = _OUTBOUND_RECENT.get(chat_id)
+    if seen is None:
+        seen = deque(maxlen=_OUTBOUND_RECENT_MAX)
+        _OUTBOUND_RECENT[chat_id] = seen
+    for sent_at, prev in list(seen):
+        if now - sent_at > _OUTBOUND_RECENT_WINDOW:
+            continue
+        # Short interjections ("嗯嗯", "好的呀") legitimately repeat in a chat;
+        # only the 12s exact-fingerprint window applies to them.
+        if min(len(prev), len(norm)) < _SIMILAR_MIN_LEN:
+            continue
+        if prev == norm:
+            return True
+        if difflib.SequenceMatcher(None, prev, norm).ratio() >= _SIMILAR_RATIO:
+            return True
+    seen.append((now, norm))
+    return False
+
+
 def _is_duplicate_send(chat_id: str, chain: list) -> bool:
     fp = _chain_fingerprint(chain)
     if not fp:
@@ -211,13 +293,52 @@ def _is_duplicate_send(chat_id: str, chain: list) -> bool:
     key = f"{chat_id}|{fp}"
     now = time.time()
     seen = _OUTBOUND_DEDUPE.get(key)
-    if seen is not None and now - seen < _OUTBOUND_DEDUPE_WINDOW:
-        return True
+    exact = seen is not None and now - seen < _OUTBOUND_DEDUPE_WINDOW
+
+    text = _plain_text_of(chain)
+    near = _is_duplicate_text(chat_id, text) if text.strip() else False
+
     _OUTBOUND_DEDUPE[key] = now
     _OUTBOUND_DEDUPE.move_to_end(key)
     while len(_OUTBOUND_DEDUPE) > _OUTBOUND_DEDUPE_MAX:
         _OUTBOUND_DEDUPE.popitem(last=False)
-    return False
+    return exact or near
+
+
+_MEDIA_REASON_MAP = {
+    "MEDIA_TOO_LARGE": "文件太大",
+    "INVALID_FILE_SIZE": "文件太大",
+    "IMAGE_TOO_LARGE": "图片太大",
+    "UPLOAD_FAILED": "服务器拒绝了上传",
+    "UNSAFE_URL": "地址不安全",
+    "HTTP_ERROR": "服务器返回错误",
+    "FLOOD_WAIT": "发送太频繁被限流",
+    "DECRYPT_FAILED": "连接加密异常",
+    "EMPTY_RESULT": "服务器无响应",
+}
+
+
+def _media_error_reason(exc: BaseException | None) -> str:
+    """Turns a send failure into something a human can read.
+
+    ``str(asyncio.TimeoutError())`` is empty, which is exactly why the old
+    code produced a bare ``[发送失败]`` with no explanation.
+    """
+    if exc is None:
+        return "未知错误"
+    code = str(getattr(exc, "code", "") or "")
+    if code:
+        # Keep unknown codes visible: they are the only clue the operator has
+        # when the server omits a human-readable message.
+        return _MEDIA_REASON_MAP.get(code, code[:60])
+    detail = str(exc).strip()
+    if isinstance(exc, asyncio.TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "网络超时"
+    if "timed out" in detail.lower() or "timeout" in detail.lower():
+        return "网络超时"
+    if detail:
+        return detail[:60]
+    return f"{type(exc).__name__}"
 
 
 async def send_chain(
@@ -275,27 +396,52 @@ async def send_chain(
         quote = None
 
     for kind, seg in media_items:
-        try:
-            data, filename, mime = await asyncio.wait_for(
-                _resolve_media_bytes(client, seg, kind), timeout=20
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[oldchat] 读取待发送媒体失败: %s", exc)
-            continue
-        try:
-            if kind == "image":
-                await client.send_image(
-                    chat_id, data, filename=filename, mime=mime, quote=quote
-                )
-            else:
-                await client.send_file(
-                    chat_id, data, filename=filename, mime=mime, quote=quote
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[oldchat] 发送媒体失败: %s", exc)
+        label = "图片" if kind == "image" else "文件"
+        data = None
+        filename = "file.bin"
+        mime = "application/octet-stream"
+        sent = False
+        last_exc: BaseException | None = None
+
+        # One retry: slow mobile networks routinely time out a single upload
+        # even though the next attempt succeeds. Never surface a bare
+        # ``[发送失败]`` with an empty reason (asyncio.TimeoutError formats as
+        # an empty string) - that used to leave the user with a cryptic marker
+        # and the model still claiming the file had been delivered.
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(1.5)
             try:
-                await client.send_text(chat_id, f"[发送失败] {exc}")
-            except Exception:
+                if data is None:
+                    data, filename, mime = await asyncio.wait_for(
+                        _resolve_media_bytes(client, seg, kind), timeout=45
+                    )
+                if kind == "image":
+                    await client.send_image(
+                        chat_id, data, filename=filename, mime=mime, quote=quote
+                    )
+                else:
+                    await client.send_file(
+                        chat_id, data, filename=filename, mime=mime, quote=quote
+                    )
+                sent = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                logger.warning(
+                    "[oldchat] 发送%s失败(第%d次): %s: %s",
+                    label,
+                    attempt + 1,
+                    type(exc).__name__,
+                    exc or "(无错误信息)",
+                )
+
+        if not sent:
+            reason = _media_error_reason(last_exc)
+            logger.error("[oldchat] %s最终发送失败: %s", label, reason)
+            try:
+                await client.send_text(chat_id, f"（{label}没发出去：{reason}）")
+            except Exception:  # noqa: BLE001
                 pass
             continue
         quote = None
