@@ -62,6 +62,15 @@ PROTOCOL_WS = "/v3/ws"
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CHARS = 4096
 
+# WebSocket tuning for unreliable mobile links. The defaults (10s handshake,
+# no keepalive) produced a reconnect loop of ``1006`` disconnects on slow
+# connections: the handshake timed out, and idle NAT mappings silently dropped
+# established sockets because no ping was ever sent.
+WS_OPEN_TIMEOUT = 30.0
+WS_PING_INTERVAL = 25.0
+WS_PING_TIMEOUT = 25.0
+WS_HELLO_TIMEOUT = 30.0
+
 CLIENTS: dict[str, "OldChatClient"] = {}
 """Active clients keyed by AstrBot platform id (adapter sets this)."""
 
@@ -385,6 +394,10 @@ class OldChatClient:
         self._session: aiohttp.ClientSession | None = None
         self._noise = _NoiseSession()
         self.ws_connected: bool = False
+        # True once a hello_ok was received on the current attempt. The adapter
+        # uses it to reset its backoff after a *successful* run, since
+        # ``ws_connected`` is cleared as soon as the socket closes.
+        self.ws_ever_ok: bool = False
         self._rpc_lock = asyncio.Lock()
         self._auth_lock = asyncio.Lock()
         self._group_cache: dict[str, dict] = {}
@@ -824,9 +837,18 @@ class OldChatClient:
         uri = self.base_url.replace("https://", "wss://").replace("http://", "ws://")
         uri = uri + PROTOCOL_WS
         self.ws_connected = False
+        self.ws_ever_ok = False
         try:
             async with websockets.connect(
-                uri, max_size=None, ping_interval=None, close_timeout=5
+                uri,
+                max_size=None,
+                open_timeout=WS_OPEN_TIMEOUT,
+                # Protocol-level keepalive: standard WS servers answer pings
+                # automatically. Without it an idle socket is silently dropped
+                # by NAT/carrier gateways and surfaces as code=1006.
+                ping_interval=WS_PING_INTERVAL,
+                ping_timeout=WS_PING_TIMEOUT,
+                close_timeout=5,
             ) as ws:
                 hello = {
                     "type": "hello",
@@ -840,7 +862,9 @@ class OldChatClient:
 
                 async def _hello_watchdog() -> None:
                     try:
-                        await asyncio.wait_for(hello_ok.wait(), timeout=12)
+                        await asyncio.wait_for(
+                            hello_ok.wait(), timeout=WS_HELLO_TIMEOUT
+                        )
                     except asyncio.TimeoutError:
                         logger.warning("[oldchat] WS hello 超时，主动断开重连")
                         try:
@@ -864,6 +888,7 @@ class OldChatClient:
                         etype = event.get("type", "")
                         if etype == "hello_ok":
                             self.ws_connected = True
+                            self.ws_ever_ok = True
                             hello_ok.set()
                             continue
                         if etype == "error":
@@ -886,16 +911,29 @@ class OldChatClient:
                         except (asyncio.CancelledError, Exception):
                             pass
         except ConnectionClosed as exc:
+            # 1006 means the socket died without a close frame - on mobile
+            # networks this is routine, not a bug worth a stack trace.
+            was_ok = self.ws_connected
             logger.warning(
                 "[oldchat] WS 断开 code=%s reason=%s", exc.code, exc.reason
             )
-            code = "WS_CLOSED" if self.ws_connected else "HELLO_TIMEOUT"
+            code = "WS_CLOSED" if was_ok else "WS_HANDSHAKE_FAILED"
             raise OldChatError(
                 code, f"WS 断开 code={exc.code} reason={exc.reason}"
             ) from exc
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise OldChatError(
+                "WS_UNREACHABLE", "WS 握手超时（网络太慢或服务器无响应）"
+            ) from exc
+        except OSError as exc:
+            raise OldChatError("WS_UNREACHABLE", f"WS 连接失败: {exc}") from exc
+        finally:
+            # Always clear the live flag: the adapter must not think the link
+            # is still healthy after this coroutine returns.
+            self.ws_connected = False
 
-        if not self.ws_connected:
-            raise OldChatError("HELLO_TIMEOUT", "WS 未收到 hello_ok")
+        if not self.ws_ever_ok:
+            raise OldChatError("WS_HANDSHAKE_FAILED", "WS 未收到 hello_ok")
 
     async def _ping_loop(self, ws) -> None:
         while True:
