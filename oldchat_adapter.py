@@ -155,6 +155,10 @@ class OldChatAdapter(Platform):
             self.config.get("resolve_quote_media", True) is not False
         )
         self._presence_enabled = self.config.get("enable_presence", True) is not False
+        # Chats whose online count is being refreshed in the background. Keeps
+        # the informational lookup off the message-handling path and prevents
+        # one task per message while the server is slow.
+        self._online_refresh: set[str] = set()
 
     def meta(self) -> PlatformMetadata:
         return PlatformMetadata(
@@ -209,6 +213,7 @@ class OldChatAdapter(Platform):
             )
         logged_in = False
         hello_failures = 0
+        unexpected = 0
         while not self._stop.is_set():
             try:
                 if not logged_in:
@@ -236,7 +241,8 @@ class OldChatAdapter(Platform):
                         client.uid or "未知",
                     )
                 await client.run_ws(self._handle_event)
-                if client.ws_connected:
+                if client.ws_ever_ok:
+                    client.ws_ever_ok = False
                     self._backoff = 1.0
                     hello_failures = 0
                 logger.warning("[oldchat] WebSocket 已关闭，准备重连")
@@ -253,14 +259,30 @@ class OldChatAdapter(Platform):
                 await self._sleep(2 if (username and password) else 10)
                 continue
             except OldChatError as exc:
-                if client.ws_connected:
+                # ``ws_ever_ok`` was set during *this* run: credentials and the
+                # crypto session are fine, only the link dropped. Reset the
+                # backoff so a single blip reconnects quickly.
+                linked = client.ws_ever_ok
+                client.ws_ever_ok = False
+                if linked:
                     self._backoff = 1.0
                     hello_failures = 0
-                if exc.code == "HELLO_TIMEOUT":
+
+                if exc.code in ("WS_UNREACHABLE", "WS_CLOSED"):
+                    # Routine on flaky mobile links (code 1006). One line, no
+                    # traceback - logging the full stack per drop just buried
+                    # everything else in the log.
+                    logger.warning("[oldchat] 连接断开，准备重连: %s", exc)
+                elif exc.code == "WS_HANDSHAKE_FAILED":
                     hello_failures += 1
-                    if hello_failures >= 2:
+                    logger.warning(
+                        "[oldchat] WS 握手未完成(连续 %s 次): %s",
+                        hello_failures,
+                        exc,
+                    )
+                    if hello_failures >= 3:
                         logger.warning(
-                            "[oldchat] 连续 %s 次 hello 失败，重建加密会话并重新登录",
+                            "[oldchat] 连续 %s 次握手失败，重建加密会话并重新登录",
                             hello_failures,
                         )
                         try:
@@ -276,13 +298,25 @@ class OldChatAdapter(Platform):
                         "[oldchat] 安全中止：服务器公钥不匹配，请核对 pinned_pubkey 配置"
                     )
                     break
-                logger.warning("[oldchat] 客户端错误: %s", exc)
+                else:
+                    logger.warning("[oldchat] 客户端错误: %s", exc)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("[oldchat] 运行异常: %s", exc)
+                # Keep the first few stack traces (they are the useful ones),
+                # then degrade to a single line so a persistent fault cannot
+                # flood the log every few seconds.
+                unexpected += 1
+                if unexpected <= 3:
+                    logger.exception("[oldchat] 运行异常: %s", exc)
+                else:
+                    logger.warning(
+                        "[oldchat] 运行异常(堆栈已省略): %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
 
-            delay = min(self._backoff, 30.0) * random.uniform(0.8, 1.2)
+            delay = min(self._backoff, 60.0) * random.uniform(0.8, 1.2)
             await self._sleep(delay)
-            self._backoff = min(self._backoff * 2, 30.0)
+            self._backoff = min(self._backoff * 2, 60.0)
 
     async def _sleep(self, seconds: float) -> None:
         try:
@@ -443,18 +477,52 @@ class OldChatAdapter(Platform):
         if exc is not None:
             logger.error("[oldchat] 处理消息失败: %s", exc, exc_info=exc)
 
+    def _refresh_online_count(self, chat_id: str) -> None:
+        """Refresh a group's online count in the background (best effort).
+
+        Presence data must never gate message delivery: the caller already used
+        the cached value, and any failure here stays inside the task.
+        """
+        client = self._client
+        if client is None or chat_id in self._online_refresh:
+            return
+        if client.online_count_fresh(chat_id):
+            return
+        self._online_refresh.add(chat_id)
+
+        async def _job() -> None:
+            try:
+                await client.chat_online_count(chat_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[oldchat] 后台刷新在线人数失败: %s", exc)
+            finally:
+                self._online_refresh.discard(chat_id)
+
+        self._spawn(_job())
+
     async def _on_group_message(self, event: dict) -> None:
         chat_id = str(event.get("chat_id") or "")
         message = event.get("message") or {}
         sender = event.get("sender") or {}
         if not chat_id or not isinstance(message, dict) or not isinstance(sender, dict):
             return
-        abm = await self._build_message(
-            chat_id=chat_id,
-            message=message,
-            sender=sender,
-            is_group=True,
-        )
+        try:
+            abm = await self._build_message(
+                chat_id=chat_id,
+                message=message,
+                sender=sender,
+                is_group=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # One malformed message must not surface as an ERROR traceback nor
+            # break the websocket dispatch loop.
+            logger.warning(
+                "[oldchat] 构建群消息失败(已跳过 seq=%s chat=%s): %s",
+                message.get("seq"),
+                chat_id,
+                exc,
+            )
+            return
         if abm:
             self.commit_event(
                 OldChatEvent(
@@ -482,12 +550,21 @@ class OldChatAdapter(Platform):
         )
         if not chat_id:
             return
-        abm = await self._build_message(
-            chat_id=chat_id,
-            message=message,
-            sender=None,
-            is_group=False,
-        )
+        try:
+            abm = await self._build_message(
+                chat_id=chat_id,
+                message=message,
+                sender=None,
+                is_group=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[oldchat] 构建私聊消息失败(已跳过 seq=%s chat=%s): %s",
+                message.get("seq"),
+                chat_id,
+                exc,
+            )
+            return
         if abm:
             self.commit_event(
                 OldChatEvent(
@@ -725,9 +802,15 @@ class OldChatAdapter(Platform):
 
         online_count = 0
         if is_group and self._presence_enabled:
-            online_count = await asyncio.wait_for(
-                client.chat_online_count(chat_id), timeout=4
-            )
+            # Informational only: read whatever is cached and refresh in the
+            # background. Never await here - a slow chat.onlineCount used to
+            # time out and take the whole incoming message down with it.
+            try:
+                online_count = client.cached_online_count(chat_id)
+                self._refresh_online_count(chat_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[oldchat] 在线人数处理失败(已忽略): %s", exc)
+                online_count = 0
         abm.raw_message["chat_online_count"] = online_count
         if is_group:
             group_name = ""
@@ -771,7 +854,11 @@ class OldChatAdapter(Platform):
             except (TypeError, ValueError):
                 mid = 0
             if mid > 0:
-                kind = qtype if qtype in ("image", "voice", "resource", "file") else "image"
+                kind = (
+                    qtype
+                    if qtype in ("image", "voice", "resource", "file", "video")
+                    else "image"
+                )
                 return mid, kind
         # A url may be inlined too.
         for key in ("url", "image_url", "media_url"):
@@ -797,6 +884,10 @@ class OldChatAdapter(Platform):
         mid, extra = self._quote_media_id(raw_quote)
         if mid > 0:
             ref = f"ocmedia://{chat_id}/{mid}/orig"
+            # ``extra`` carries the quoted media's real kind here. Keeping it
+            # matters: without this, a quoted file/voice would be resolved and
+            # emitted as an Image component.
+            kind = extra or "image"
         elif mid == -1:
             ref = extra
 
@@ -817,6 +908,11 @@ class OldChatAdapter(Platform):
                     break
 
         if not ref:
+            return None
+        # Only images belong in an Image component. Quoting a file/voice/video
+        # used to resolve its URL and emit ``Image(file=<non-image>)``, which
+        # AstrBot then failed to decode ("cannot identify image file").
+        if kind in ("file", "voice", "video", "resource"):
             return None
         try:
             url = await asyncio.wait_for(
