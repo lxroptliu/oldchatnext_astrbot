@@ -3,4 +3,4 @@ display_name: 旧聊 Next (ocnext) 平台适配器
 short_desc: 让 AstrBot 接入旧聊 Next，含防刷屏与账号安全加固
 desc: 旧聊 Next (ocnext) 平台适配器（含防回环刷屏与账号/平台安全加固）
 author: ruansik
-version: 2.1.0
+version: 2.1.1
