@@ -20,7 +20,7 @@ from . import oldchat_adapter  # noqa: F401  (registers the platform adapter)
     "oldchatnext_astrbot",
     "ruansik",
     "旧聊 Next (ocnext) 平台适配器，支持群聊/私聊、@、引用与唤醒词，含防刷屏与账号安全加固",
-    "1.3.4",
+    "2.1.0",
 )
 class Main(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
